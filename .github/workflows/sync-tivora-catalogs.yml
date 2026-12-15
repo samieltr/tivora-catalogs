@@ -1,0 +1,40 @@
+name: Sync Tivora Global Catalogs
+
+on:
+  schedule:
+    # Runs every 12 hours (~280 TMDB requests/day total for unlimited users)
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch regional TMDB catalogs
+        env:
+          TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: python3 catalog-sync/fetch_catalogs.py
+
+      - name: Commit updated JSON catalogs
+        run: |
+          git config user.name "tivora-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add catalog-sync/output/*.json
+          if git diff --staged --quiet; then
+            echo "No catalog changes to commit."
+          else
+            git commit -m "chore: update regional TMDB catalogs"
+            git push
+          fi
