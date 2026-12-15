@@ -9,6 +9,7 @@ total instead of per-device API calls, while keeping TMDB credentials out of the
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import os
@@ -42,7 +43,6 @@ PROVIDERS = {
     1899: ("Max", "com.wbd.stream", "flatrate"),
     350: ("Apple TV+", "com.apple.atve.androidtv.appletv", "flatrate"),
     122: ("Disney+", "com.disney.disneyplus", "flatrate"),
-    3: ("Google TV", "com.google.android.videos", "rent|buy"),
     2: ("Apple TV", "com.apple.atve.androidtv.appletv", "rent|buy"),
 }
 
@@ -70,19 +70,121 @@ GENRE_MAP = {
 
 def deep_link_for(package_name: str, title: str) -> str:
     q = urllib.parse.quote_plus(title)
-    if package_name == "com.google.android.videos":
-        return f"https://play.google.com/store/search?q={q}&c=movies"
     if package_name == "com.apple.atve.androidtv.appletv":
         return f"https://tv.apple.com/search?term={q}"
     if package_name == "com.amazon.amazonvideo.livingroom":
         return f"https://app.primevideo.com/search?phrase={q}"
     if package_name == "com.netflix.ninja":
-        return f"https://www.netflix.com/search?q={q}"
+        return f"nflx://www.netflix.com/search?q={q}"
     if package_name == "com.disney.disneyplus":
         return f"https://www.disneyplus.com/search?q={q}"
     if package_name == "com.wbd.stream":
         return f"https://play.max.com/search?q={q}"
-    return f"https://play.google.com/store/search?q={q}&c=movies"
+    return f"https://www.themoviedb.org/search?query={q}"
+
+
+JUSTWATCH_QUERY = """query GetTitleOffers($country: Country!, $q: String!) {
+  popularTitles(country: $country, first: 5, filter: {searchQuery: $q}) {
+    edges {
+      node {
+        content(country: $country, language: "en") {
+          title
+          externalIds { tmdbId }
+        }
+        tvOffers: offers(country: $country, platform: ANDROID_TV) {
+          standardWebURL
+          package { technicalName }
+        }
+        webOffers: offers(country: $country, platform: WEB) {
+          standardWebURL
+          package { technicalName }
+        }
+      }
+    }
+  }
+}"""
+
+
+def matches_provider_offer(target_pkg: str, offer: dict) -> bool:
+    url = (offer.get("standardWebURL") or "").lower()
+    tech = ((offer.get("package") or {}).get("technicalName") or "").lower()
+    if not url.startswith("http"):
+        return False
+    if target_pkg == "com.netflix.ninja":
+        return "netflix.com/title/" in url or tech in ("nfx", "nfk")
+    if target_pkg == "com.amazon.amazonvideo.livingroom":
+        return "primevideo.com/detail" in url or "watch.amazon." in url or tech in ("amp", "prv", "amz")
+    if target_pkg == "com.disney.disneyplus":
+        return "disneyplus.com/" in url or tech == "dnp"
+    if target_pkg == "com.wbd.stream":
+        return "play.max.com/" in url or "play.hbomax.com/" in url or tech in ("mxx", "hbm")
+    if target_pkg == "com.apple.atve.androidtv.appletv":
+        return "tv.apple.com/" in url or tech in ("atp", "itu")
+    return False
+
+
+def resolve_justwatch_url(country_code: str, item: dict) -> str | None:
+    tmdb_id = str(item.get("_tmdbId") or "")
+    target_pkg = item.get("targetPackage") or ""
+    if not tmdb_id or not target_pkg:
+        return None
+
+    queries = []
+    for candidate in (item.get("_origTitle"), item.get("title")):
+        c = (candidate or "").strip()
+        if c and c not in queries:
+            queries.append(c)
+
+    for q in queries:
+        try:
+            body = json.dumps(
+                {"query": JUSTWATCH_QUERY, "variables": {"country": country_code, "q": q}}
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://apis.justwatch.com/graphql",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "TivoraCatalogSync/1.1",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            edges = ((data.get("data") or {}).get("popularTitles") or {}).get("edges") or []
+            matched_node = None
+            for edge in edges:
+                node = edge.get("node") or {}
+                ext = (node.get("content") or {}).get("externalIds") or {}
+                if str(ext.get("tmdbId") or "") == tmdb_id:
+                    matched_node = node
+                    break
+            if matched_node is None and edges:
+                first_node = edges[0].get("node") or {}
+                first_title = ((first_node.get("content") or {}).get("title") or "").strip().lower()
+                if first_title and first_title == q.lower():
+                    matched_node = first_node
+            if matched_node is None:
+                continue
+
+            for offer in (matched_node.get("tvOffers") or []) + (matched_node.get("webOffers") or []):
+                if matches_provider_offer(target_pkg, offer):
+                    return offer["standardWebURL"]
+        except Exception:
+            continue
+    return None
+
+
+def enrich_deep_links(country_code: str, items: list) -> None:
+    def _enrich_one(item: dict) -> None:
+        direct_url = resolve_justwatch_url(country_code, item)
+        if direct_url:
+            item["deepLinkUrl"] = direct_url
+        item.pop("_tmdbId", None)
+        item.pop("_origTitle", None)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_enrich_one, items))
 
 
 def tmdb_get(path_and_query: str, token: str, api_key: str) -> dict:
@@ -128,7 +230,10 @@ def fetch_provider_items(
     out = []
     for obj in (data.get("results") or [])[:16]:
         tmdb_id = obj.get("id") or 0
-        title = (obj.get("title") if is_movie else obj.get("name") or "").strip()
+        raw_title = obj.get("title") if is_movie else obj.get("name")
+        title = (raw_title or "").strip()
+        raw_orig = obj.get("original_title") if is_movie else obj.get("original_name")
+        orig_title = (raw_orig or "").strip()
         if not tmdb_id or not title:
             continue
 
@@ -150,6 +255,8 @@ def fetch_provider_items(
         out.append(
             {
                 "id": f"tmdb:{media_type}:{tmdb_id}",
+                "_tmdbId": tmdb_id,
+                "_origTitle": orig_title,
                 "title": title,
                 "type": "movie" if is_movie else "series",
                 "platformName": name,
@@ -196,15 +303,15 @@ def sync_region(code: str, tmdb_lang: str, sub_ids: list, token: str, api_key: s
     sub_pools = [p for p in sub_pools if p]
 
     rent_pools = [
-        fetch_provider_items("movie", 3, code, tmdb_lang, token, api_key),
         fetch_provider_items("movie", 2, code, tmdb_lang, token, api_key),
     ]
     rent_pools = [p for p in rent_pools if p]
 
     combined = []
     seen = set()
-    merge_round_robin(sub_pools, combined, seen, 48)
+    merge_round_robin(sub_pools, combined, seen, 54)
     merge_round_robin(rent_pools, combined, seen, 60)
+    enrich_deep_links(code, combined)
     return combined
 
 
